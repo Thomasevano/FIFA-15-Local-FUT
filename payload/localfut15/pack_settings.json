@@ -188,6 +188,7 @@
       "rare_slots": 1,
       "player_rare_slots": 0,
       "special_chance": 0.0,
+      "position_modifier_chance": 0.05,
       "art_asset_id": 7
     },
     "24": {
@@ -206,6 +207,7 @@
       "rare_slots": 12,
       "player_rare_slots": 0,
       "special_chance": 0.0,
+      "position_modifier_chance": 0.05,
       "art_asset_id": 7
     },
     "25": {

@@ -118,6 +118,10 @@ CFG = load_config()
 PACK_SETTINGS_PATH = ROOT / "pack_settings.json"
 
 DEFAULT_SPECIAL_WEIGHTS = {"3":55,"4":4,"5":2,"6":3,"7":4,"8":12,"9":5,"11":8}
+# Position cards are useful but valuable consumables in FUT 15. This is the
+# chance per eligible rare-consumable slot, not the chance per whole pack.
+# Individual packs can override it with `position_modifier_chance`.
+DEFAULT_POSITION_MODIFIER_CHANCE = 0.05
 DEFAULT_PACK_SETTINGS = {
     "next_pack_id": 20,
     "packs": {
@@ -147,7 +151,8 @@ def _merge_pack_settings(raw):
             if isinstance(cfg,dict):
                 base={"enabled":True,"name":f"FUT Pack {pid}","bio":"A FIFA 15 Ultimate Team pack.","price":7500,"size":12,
                       "gold_weight":100,"silver_weight":0,"bronze_weight":0,
-                      "rare_slots":3,"special_chance":0.10,"special_weights":dict(legacy_weights)}
+                      "rare_slots":3,"special_chance":0.10,"special_weights":dict(legacy_weights),
+                      "position_modifier_chance":DEFAULT_POSITION_MODIFIER_CHANCE}
                 base.update(cfg)
                 weights=base.get("special_weights") if isinstance(base.get("special_weights"),dict) else legacy_weights
                 weights={str(k):v for k,v in weights.items() if str(k) not in ("12","15")}
@@ -423,6 +428,67 @@ def _consumable_family_from_definition(definition: dict[str, Any] | None) -> str
     if kind.startswith("playstyle_"): return "playstyle"
     if kind.startswith("managerleague_"): return "managerleague"
     return "development"
+
+
+# The complete retail consumable catalogue already contains the FIFA 15
+# position conversions, but the compact pack-tested catalogue intentionally
+# started without them. Add only the pack-eligible position rows here rather
+# than asking users to paste a second Python catalogue into the server.
+POSITION_MODIFIERS_CATALOG: list[dict[str, Any]] = []
+_pack_catalog_resource_ids = {
+    int(x.get("resourceId", 0) or 0) for x in CONSUMABLE_CATALOG
+    if int(x.get("resourceId", 0) or 0) > 0
+}
+for _definition in FULL_CONSUMABLE_CATALOG:
+    if not bool(_definition.get("packEligible", False)):
+        continue
+    if _consumable_family_from_definition(_definition) != "position":
+        continue
+    _rid = int(_definition.get("resourceId", 0) or 0)
+    if not _rid or _rid in _pack_catalog_resource_ids:
+        continue
+    _position_spec = dict(_definition)
+    _position_spec["resourceId"] = _rid
+    _position_spec["tier"] = str(
+        _position_spec.get("tier", _position_spec.get("quality", "gold")) or "gold"
+    ).lower()
+    _position_spec["rareflag"] = int(
+        _position_spec.get("rareflag", _position_spec.get("rareFlag", 1)) or 1
+    )
+    _position_spec["rareFlag"] = int(_position_spec["rareflag"])
+    _position_spec.setdefault("itemType", "training")
+    POSITION_MODIFIERS_CATALOG.append(_position_spec)
+    CONSUMABLE_CATALOG.append(_position_spec)
+    _pack_catalog_resource_ids.add(_rid)
+
+if POSITION_MODIFIERS_CATALOG:
+    log.info("Pack consumable pool added %d FIFA 15 position modifiers", len(POSITION_MODIFIERS_CATALOG))
+
+
+_DEFAULT_CONSUMABLE_PACK_WEIGHTS = {
+    # Used when an older compact row has no explicit weightrare field.
+    "contracts": 100.0,
+    "managercontracts": 100.0,
+    "fitness": 70.0,
+    "healing": 20.0,
+    "training": 2.0,
+    "position": 20.0,
+    "playstyle": 20.0,
+    "managerleague": 15.0,
+}
+
+
+def _consumable_pack_weight(spec: dict[str, Any]) -> float:
+    """Return a positive selection weight for one consumable definition."""
+    raw = spec.get("packWeight", spec.get("weightrare"))
+    if raw is None:
+        raw = _DEFAULT_CONSUMABLE_PACK_WEIGHTS.get(
+            _consumable_family_from_definition(spec), 100.0
+        )
+    try:
+        return max(0.01, float(raw))
+    except (TypeError, ValueError):
+        return 1.0
 
 def _consumable_family_from_item(item: dict[str, Any]) -> str:
     try:
@@ -939,6 +1005,10 @@ class State:
         definition.update(spec)
         spec = definition
         rare = int(spec.get("rareflag", spec.get("rareFlag", 0)) or 0)
+        try:
+            pack_weight = max(0, int(spec.get("packWeight", spec.get("weightrare", 100 if rare else 0)) or 0))
+        except (TypeError, ValueError):
+            pack_weight = 100 if rare else 0
         tier = str(spec.get("tier", spec.get("quality", "gold")) or "gold").lower()
         discard = {"bronze": 18, "silver": 32, "gold": 64}.get(tier, 32) * (2 if rare else 1)
         kind = str(spec.get("kind", "consumable") or "consumable")
@@ -956,7 +1026,7 @@ class State:
             "itemState": "free",
             "itemType": item_type,
             "rareflag": rare,
-            "weightrare": 100 if rare else 0,
+            "weightrare": pack_weight,
             "resourceGameYear": 2015,
             "owners": 1,
             "untradeable": False,
@@ -2521,6 +2591,13 @@ class State:
         player_rare_slots = max(0, min(player_slots, int(pcfg.get("player_rare_slots", min(rare_slots, player_slots)))))
         club_rare_slots = max(0, min(club_item_slots, rare_slots - player_rare_slots))
         misc_rare_slots = max(0, min(misc_slots, rare_slots - player_rare_slots - club_rare_slots))
+        try:
+            position_modifier_chance = max(
+                0.0,
+                min(1.0, float(pcfg.get("position_modifier_chance", DEFAULT_POSITION_MODIFIER_CHANCE) or 0.0)),
+            )
+        except (TypeError, ValueError):
+            position_modifier_chance = DEFAULT_POSITION_MODIFIER_CHANCE
         special_chance = max(0.0, min(1.0, float(pcfg.get("special_chance", 0.10))))
         max_special_players = max(0, min(player_slots, int(pcfg.get("max_special_players", 2) or 0)))
         tier_weights = {
@@ -2660,42 +2737,94 @@ class State:
                 random.shuffle(misc_pools[t][k])
 
         used_misc: set[int] = set()
-        def pop_misc(tier: str, rarity: str):
-            pool = misc_pools[tier][rarity]
-            while pool:
-                spec = pool.pop()
-                rid = int(spec.get("resourceId", 0) or 0)
-                if rid and rid not in used_misc:
-                    used_misc.add(rid)
-                    return spec
-            return None
+
+        def pick_misc(
+            tier: str,
+            rarity: str,
+            *,
+            family_filter: str | None = None,
+            exclude_family: str | None = None,
+        ):
+            """Pick a consumable with weighted definitions and soft uniqueness.
+
+            A definition is used once before repeats are allowed, but a long
+            Rare Consumables Pack does not force the pool to switch to another
+            family merely because its small unique catalogue was exhausted.
+            """
+            pool = misc_pools.get(tier, {}).get(rarity, [])
+            if not pool:
+                return None
+
+            def matches(spec: dict[str, Any]) -> bool:
+                family = _consumable_family_from_definition(spec)
+                if family_filter and family != family_filter:
+                    return False
+                if exclude_family and family == exclude_family:
+                    return False
+                return True
+
+            eligible = [spec for spec in pool if matches(spec)]
+            if not eligible:
+                return None
+            unique = [
+                spec for spec in eligible
+                if int(spec.get("resourceId", 0) or 0) not in used_misc
+            ]
+            candidates = unique or eligible
+            spec = weighted_choice([
+                (candidate, _consumable_pack_weight(candidate))
+                for candidate in candidates
+            ])
+            if spec is None:
+                return None
+            rid = int(spec.get("resourceId", 0) or 0)
+            if rid and rid not in used_misc:
+                used_misc.add(rid)
+                try:
+                    pool.remove(spec)
+                except ValueError:
+                    pass
+            return spec
+
+        def pick_rare_misc(tier: str):
+            # A dedicated consumable pack can still restrict itself to one
+            # family. Otherwise position cards get their own explicit chance;
+            # their 20 definitions no longer dominate the other rare rows.
+            if misc_family:
+                return pick_misc(tier, "rare", family_filter=misc_family)
+            position_pool = [
+                spec for spec in misc_pools.get(tier, {}).get("rare", [])
+                if _consumable_family_from_definition(spec) == "position"
+            ]
+            if position_pool and random.random() < position_modifier_chance:
+                selected = pick_misc(tier, "rare", family_filter="position")
+                if selected is not None:
+                    return selected
+            return pick_misc(tier, "rare", exclude_family="position") or pick_misc(tier, "rare")
 
         misc_selected: list[dict[str, Any]] = []
         for _ in range(misc_rare_slots):
             tier = choose_tier()
-            spec = pop_misc(tier, "rare")
+            spec = pick_rare_misc(tier)
             if spec is None:
                 for alt in [t for t, w in tier_weights.items() if w > 0 and t != tier]:
-                    spec = pop_misc(alt, "rare")
+                    spec = pick_rare_misc(alt)
                     if spec is not None: break
             if spec is None:
                 # Retail packs can contain multiple copies of the same consumable
-                # definition. Our compact local catalogue has fewer distinct rare
-                # Gold definitions than a 12-card Rare Consumables Pack, so allow
-                # definition repeats after exhausting unique rows.
-                candidates = [x for x in CONSUMABLE_CATALOG if str(x.get("tier")) == tier and int(x.get("rareflag", 0) or 0) > 0 and (not misc_family or _consumable_family_from_definition(x) == misc_family)]
-                spec = random.choice(candidates) if candidates else None
+                # definition. Search the selected tier while preserving the
+                # same family restriction and explicit position probability.
+                spec = pick_rare_misc(tier)
             if spec is None:
                 raise RuntimeError("Configured rare consumable pool is empty")
             misc_selected.append(spec)
         for _ in range(misc_slots - misc_rare_slots):
             tier = choose_tier()
-            spec = pop_misc(tier, "common")
+            spec = pick_misc(tier, "common", family_filter=misc_family or None)
             if spec is None:
                 # Real packs can contain repeated consumable definitions. If our deliberately
                 # small catalogue runs out, choose again rather than silently filling with players.
-                candidates = [x for x in CONSUMABLE_CATALOG if str(x.get("tier")) == tier and int(x.get("rareflag", 0) or 0) == 0 and (not misc_family or _consumable_family_from_definition(x) == misc_family)]
-                spec = random.choice(candidates) if candidates else None
+                spec = pick_misc(tier, "common", family_filter=misc_family or None)
             if spec is None:
                 raise RuntimeError("Configured common consumable pool is empty")
             misc_selected.append(spec)
