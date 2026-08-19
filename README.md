@@ -37,6 +37,7 @@ Run **`ADD_COINS.cmd`** and enter how many local coins you want to add. The defa
 
 - Persistent local FUT club/profile.
 - Store and pack opening, including promo packs.
+- Position modifier consumables in pack pools; see the [position modifiers handoff](docs/POSITION_MODIFIERS_HANDOFF.md).
 - FIFA 15 player database and special-card pack pools.
 - Club consumables.
 - Badge/kit/stadium/ball support.
